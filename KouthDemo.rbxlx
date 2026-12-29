@@ -1,0 +1,403 @@
+<roblox version="4">
+  <Item class="Workspace" referent="RBXWorkspace">
+    <Properties>
+      <string name="Name">Workspace</string>
+    </Properties>
+    <Item class="Part" referent="RBXStage">
+      <Properties>
+        <string name="Name">Stage</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>100</X>
+          <Y>1</Y>
+          <Z>100</Z>
+        </Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="RBXSpawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>8</X>
+          <Y>2</Y>
+          <Z>8</Z>
+        </Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="RBXServerScriptService">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="ModuleScript" referent="RBXCrafting">
+      <Properties>
+        <string name="Name">Crafting</string>
+        <ProtectedString name="Source">-- ModuleScript para uso no servidor. O cliente escolhe apenas o id da receita.
+local recipes = {
+    torch = { wood = 2, cloth = 1 },
+    bandage = { cloth = 2 },
+}
+
+-- A capacidade é medida em unidades, incluindo o item recém-criado.
+local function craft(items, id, capacity)
+    local cost = recipes[id]
+    if not cost then return nil, "unknown_recipe" end
+
+    local nextItems, total = {}, 0
+    for name, count in pairs(items) do
+        assert(count &gt;= 0 and count % 1 == 0, "invalid inventory")
+        nextItems[name] = count
+        total = total + count
+    end
+
+    -- Trabalhar numa cópia evita consumo parcial se faltar um ingrediente.
+    for name, amount in pairs(cost) do
+        local left = (nextItems[name] or 0) - amount
+        if left &lt; 0 then return nil, "missing_material" end
+        nextItems[name] = left &gt; 0 and left or nil
+        total = total - amount
+    end
+    if total + 1 &gt; capacity then return nil, "capacity" end
+    nextItems[id] = (nextItems[id] or 0) + 1
+    return nextItems
+end
+
+return craft
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBXMoshPit">
+      <Properties>
+        <string name="Name">MoshPit</string>
+        <ProtectedString name="Source">-- Uma instância por rodada. Chame hit apenas após validar o contato no servidor.
+local MoshPit = {}
+
+function MoshPit.new(clock)
+    local players = {}
+    local round = {}
+
+    function round.hit(userId, inside)
+        local state = players[userId]
+        if not inside then return 0, state and state.score or 0 end
+        local now = clock()
+        if not state then
+            state = { last = -math.huge, combo = 0, score = 0 }
+            players[userId] = state
+        end
+        local elapsed = now - state.last
+        -- Contatos repetidos do mesmo salto não renovam o combo.
+        if elapsed &lt; 0.5 then return 0, state.score end
+        state.combo = elapsed &lt;= 2 and math.min(4, state.combo + 1) or 1
+        state.last = now
+        local earned = 10 * state.combo
+        state.score = state.score + earned
+        return earned, state.score
+    end
+
+    function round.remove(userId)
+        players[userId] = nil
+    end
+
+    return round
+end
+
+return MoshPit
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="RBXTests">
+      <Properties>
+        <string name="Name">Tests</string>
+        <ProtectedString name="Source">-- Em Studio, coloque este Script e os dois ModuleScripts na mesma pasta.
+local function loadModule(name)
+    if script then return require(script.Parent:WaitForChild(name)) end
+    return dofile(name .. ".luau")
+end
+
+local craft = loadModule("Crafting")
+local pit = loadModule("MoshPit")
+local checks = 0
+local function check(condition, label)
+    assert(condition, label)
+    checks = checks + 1
+end
+
+local bag = {wood = 2, cloth = 1}
+local out = craft(bag, "torch", 3)
+check(out.torch == 1 and not out.wood and not out.cloth, "consume materials")
+check(bag.wood == 2 and bag.cloth == 1 and not bag.torch, "original unchanged")
+local function reject(items, id, cap, reason)
+    local result, err = craft(items, id, cap)
+    check(result == nil and err == reason, reason)
+end
+reject(bag, "axe", 3, "unknown_recipe")
+reject(bag, "bandage", 3, "missing_material")
+reject(bag, "torch", 0, "capacity")
+check(bag.cloth == 1 and bag.wood == 2, "rollback")
+check(craft({cloth=2, bandage=1}, "bandage", 2).bandage == 2, "stack")
+
+local now = 0
+local round = pit.new(function() return now end)
+check(round.hit(1, false) == 0, "outside")
+check(round.hit(1, true) == 10, "first")
+now = 0.49
+check(round.hit(1, true) == 0, "debounce")
+check(round.hit(2, true) == 10, "independent players")
+now = 0.5
+check(round.hit(1, true) == 20, "cooldown boundary")
+now = 2.5
+check(round.hit(1, true) == 30, "combo boundary")
+now = 3
+check(round.hit(1, true) == 40, "max combo")
+now = 4
+check(round.hit(1, true) == 40, "cap")
+now = 6.1
+local earned, total = round.hit(1, true)
+check(earned == 10 and total == 150, "timeout preserves score")
+round.remove(1)
+local _, fresh = round.hit(1, true)
+check(fresh == 10, "cleanup")
+
+local Workshop = loadModule("Workshop")
+local alice, bob = Workshop.new(), Workshop.new()
+local initial = alice("sync")
+check(initial.revision == 0 and initial.wood == 4, "initial inventory")
+initial.wood = 900
+check(alice("sync").wood == 4, "snapshot isolation")
+check(alice({}, 0).code == "bad_request", "invalid type")
+check(alice("free_gold", 0).code == "unknown_recipe", "unknown id")
+check(alice("torch", 99).code == "stale", "future revision")
+local first = alice("torch", 0)
+check(first.torch == 1 and first.wood == 2 and first.cloth == 3, "commit")
+local replay = alice("torch", 0)
+check(replay.code == "stale" and replay.torch == 1, "duplicate request")
+check(bob("sync").torch == 0 and bob("sync").wood == 4, "player isolation")
+check(alice("bandage", 1).revision == 2, "second commit")
+local refused = alice("bandage", 2)
+check(refused.code == "missing_material" and refused.revision == 2, "no change")
+check(alice("torch", 2).torch == 2, "retry after rejection")
+print(checks .. " checks passed")
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBXWorkshop">
+      <Properties>
+        <string name="Name">Workshop</string>
+        <ProtectedString name="Source">-- Uma sessão por jogador. A revisão muda só quando o crafting é concluído.
+local craft = script and require(script.Parent.Crafting) or dofile("Crafting.luau")
+local Workshop = {}
+
+function Workshop.new()
+    local items = {wood = 4, cloth = 4}
+    local revision = 0
+    local function snapshot(code)
+        return {
+            code = code, revision = revision,
+            wood = items.wood or 0, cloth = items.cloth or 0,
+            torch = items.torch or 0, bandage = items.bandage or 0,
+        }
+    end
+
+    -- Sem yield entre a leitura da revisão e a troca do inventário.
+    return function(id, expected)
+        if id == "sync" then return snapshot("ready") end
+        if type(id) ~= "string" or #id &gt; 16 then return snapshot("bad_request") end
+        if expected ~= revision then return snapshot("stale") end
+        local updated, reason = craft(items, id, 8)
+        if not updated then return snapshot(reason) end
+        items = updated
+        revision = revision + 1
+        return snapshot("crafted")
+    end
+end
+
+return Workshop
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="RBXWorkshopServer">
+      <Properties>
+        <string name="Name">WorkshopServer</string>
+        <ProtectedString name="Source">-- Demonstração isolada para Studio. Nenhum inventário é salvo entre sessões.
+if not game:GetService("RunService"):IsStudio() then return end
+local Players = game:GetService("Players")
+local Workshop = require(script.Parent.Workshop)
+local sessions = {}
+local event = Instance.new("RemoteEvent")
+event.Name = "KouthWorkshop"
+
+event.OnServerEvent:Connect(function(player, recipe, revision)
+    if player.Parent ~= Players then return end
+    local session = sessions[player]
+    if not session then
+        session = {request = Workshop.new(), nextAllowed = -math.huge}
+        sessions[player] = session
+    end
+    local now = os.clock()
+    if now &lt; session.nextAllowed then return end
+    session.nextAllowed = now + 0.15
+    event:FireClient(player, session.request(recipe, revision))
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    sessions[player] = nil
+end)
+event.Parent = game:GetService("ReplicatedStorage")
+</ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="RBXStarterPlayer">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="RBXStarterPlayerScripts">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="RBXCamera">
+        <Properties>
+          <string name="Name">Camera</string>
+          <ProtectedString name="Source">-- LocalScript em StarterPlayerScripts. Somente em sessões de teste no Studio.
+local run = game:GetService("RunService")
+if not run:IsStudio() then return end
+
+local input = game:GetService("UserInputService")
+local player = game:GetService("Players").LocalPlayer
+local shots = {}
+local active
+
+local function stop()
+    local take = active
+    if not take then return end
+    active = nil
+    take.connection:Disconnect()
+    local cam = take.camera
+    if cam.Parent then
+        cam.CFrame = take.frame
+        cam.Focus = take.focus
+        cam.FieldOfView = take.fov
+        cam.CameraType = take.mode
+    end
+end
+
+local function play()
+    if active or not shots[1] or not shots[2] then return end
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local take = {
+        camera = cam, frame = cam.CFrame, focus = cam.Focus,
+        fov = cam.FieldOfView, mode = cam.CameraType,
+    }
+    active = take
+    cam.CameraType = Enum.CameraType.Scriptable
+    local elapsed = 0
+    take.connection = run.RenderStepped:Connect(function(dt)
+        elapsed = elapsed + dt
+        local t = math.min(elapsed / 3, 1)
+        local blend = t * t * (3 - 2 * t)
+        local a, b = shots[1], shots[2]
+        cam.CFrame = a.frame:Lerp(b.frame, blend)
+        cam.Focus = a.focus:Lerp(b.focus, blend)
+        cam.FieldOfView = a.fov + (b.fov - a.fov) * blend
+        if elapsed &gt;= 4 then stop() end
+    end)
+end
+
+local keys = {[Enum.KeyCode.J] = 1, [Enum.KeyCode.K] = 2}
+input.InputBegan:Connect(function(event, processed)
+    if processed or input:GetFocusedTextBox() then return end
+    local key = event.KeyCode
+    local slot = keys[key]
+    local cam = workspace.CurrentCamera
+    if slot and cam and not active then
+        shots[slot] = {frame = cam.CFrame, focus = cam.Focus, fov = cam.FieldOfView}
+        print("Plano salvo", slot)
+    elseif key == Enum.KeyCode.P then
+        play()
+    elseif key == Enum.KeyCode.X then
+        stop()
+    end
+end)
+workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(stop)
+player.CharacterRemoving:Connect(stop)
+script.Destroying:Connect(stop)
+</ProtectedString>
+        </Properties>
+      </Item>
+      <Item class="LocalScript" referent="RBXWorkshopUI">
+        <Properties>
+          <string name="Name">WorkshopUI</string>
+          <ProtectedString name="Source">if not game:GetService("RunService"):IsStudio() then return end
+local player = game:GetService("Players").LocalPlayer
+local event = game:GetService("ReplicatedStorage"):WaitForChild("KouthWorkshop")
+local gui = Instance.new("ScreenGui")
+gui.Name = "Bancada"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(292, 176)
+panel.Position = UDim2.new(0.5, -146, 0, 12)
+panel.BackgroundColor3 = Color3.fromRGB(18, 15, 23)
+panel.Parent = gui
+Instance.new("UICorner", panel)
+
+local accent = Color3.fromRGB(255, 97, 172)
+local function row(class, text, y, height)
+    local ui = Instance.new(class)
+    ui.Size = UDim2.new(1, -24, 0, height)
+    ui.Position = UDim2.fromOffset(12, y)
+    ui.BackgroundTransparency = 1
+    ui.Font = Enum.Font.GothamMedium
+    ui.TextColor3 = Color3.new(1, 1, 1)
+    ui.TextSize = 14
+    ui.Text = text
+    ui.Parent = panel
+    return ui
+end
+
+local status = row("TextLabel", "Sincronizando…", 5, 24)
+status.TextColor3 = accent
+local stock = row("TextLabel", "", 30, 40)
+local messages = {
+    ready = "KOUTH  /  BANCADA", crafted = "Item criado",
+    stale = "Inventário atualizado. Tente de novo.",
+    missing_material = "Material insuficiente", capacity = "Sem espaço",
+}
+local revision = -1
+local unlock = 0
+local function button(id, label, y)
+    local ui = row("TextButton", label, y, 40)
+    ui.BackgroundTransparency = 0
+    ui.BackgroundColor3 = accent
+    ui.TextColor3 = panel.BackgroundColor3
+    Instance.new("UICorner", ui)
+    ui.Activated:Connect(function()
+        if revision &lt; 0 or os.clock() &lt; unlock then return end
+        unlock = os.clock() + 0.3
+        event:FireServer(id, revision)
+    end)
+end
+
+button("torch", "Tocha   /   2 madeiras + 1 tecido", 77)
+button("bandage", "Bandagem   /   2 tecidos", 124)
+event.OnClientEvent:Connect(function(state)
+    if state.revision &lt; revision then return end
+    revision = state.revision
+    status.Text = messages[state.code] or "Pedido recusado"
+    stock.Text = ("Madeira %d   ·   Tecido %d\\nTochas %d   ·   Bandagens %d"):format(
+        state.wood, state.cloth, state.torch, state.bandage)
+end)
+repeat
+    unlock = os.clock() + 0.3
+    event:FireServer("sync")
+    task.wait(1)
+until revision &gt;= 0
+</ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>
